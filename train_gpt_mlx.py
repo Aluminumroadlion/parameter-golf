@@ -6,6 +6,7 @@ Hard stop: To keep readable for newcomers, let's make sure `train_gpt.py` and `t
 """
 from __future__ import annotations
 
+import base64
 import glob
 import json
 import math
@@ -89,6 +90,7 @@ class Hyperparameters:
     muon_momentum_warmup_start: float = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
     muon_momentum_warmup_steps: int = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
     grad_clip_norm: float = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+    use_sparse_head: bool = bool(int(os.environ.get("USE_SPARSE_HEAD", "0")))
 
     out_dir: str = os.environ.get("OUT_DIR", "logs")
 
@@ -132,6 +134,15 @@ INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
     ).split(",")
     if pattern
 )
+
+# Sparse token co-occurrence mask (same as train_gpt.py).
+_WALK_MASK_B64 = "eNrt3dty5DgMA9Dg/396X6dqprbSiS3xcvCaTosAQVpW29LX113kCwAAAAAAAAAAYDAsgAGofwAAAIA9ExABEAAAAAAAAMANmAAEYBUAAAAAAADArT8p5EIGHvvWfgpkmKuyvfBzNfjcVi/tEiCAKQGYjN1XIpt9X4dW1vLP9gpcHUB2a+4a2E6wjGQWqb0VY1RgKykymHNWFnyU39b52L5Z94IJZ3h+rCNG/f4SslaI9Wf9IpvLcHNHtWQzUstQjPmkVFq3kYt83aUT+oPuuqYEI59cDeDafzfkLLdMFIySdfHban95BwAAAOg/v8vtANpPSNNtmFR33s3nMXM6v+3yWu8u0LuY74VX/Z7/h0/PpqExPHd9a7AQvLYwq8kvLoYuG9Hke/+a//9UistatufnG1nJXznI++zygU/yxHC5m425vSnrBq4RQ1YJfSL0as1/1K/OU36Oz2xp742Z9qnQkbWs0wN5Mf630aS/kXM6T1ldrr8cNh99YuNOXx3opJSQ9qV+Puwtt71jglp0W+iB9JOKhBStKcx/Z3nsgkDU056Gn6ufNMsaKUmGkV5zr50d9k1nJmbGVwbdsA/76lvc3NfLEsMIDXM2SHPiM2M3P9s0msEeCeduRHTpe7Pd+3OkSRHjZHijDutdiDP9OTsFan5hZDjPbHfgJoaRxlOh1theIrK8ssVceaNq2cJN+HIjl3Qda+WioAvSILEubMuYfeYrziOFI3cQZ91Alt772piqX5QZpIeWWEoL5zNXHNlbJLUiW75tU2awjVoad5PqyeM5MB9TAe3oRTva543QfaJuEc1Pgghjtwx14yqDCzQRqX13YPZRvbVjzAqq2W7lqHuhI0vUmWwinROVsdnRgCi8KizsBWSzUbKwjEtVX3G8x/hiwFZ7WkQbKQClql2h2EKkcAdLMgB6fQNOgZhYTmMR+FKfqI7fqRBClBmFl7urMvBErxRlr1guaZJq5Ox8D7J4gKoNHblXCltQjSrZKlZklwDimqkSnTsrYhrUJSB1VtEPYXhQM0JfSMHhqwNEyrbSclUEfhig0dKpd5jr4PC6wzwDhMJ8Bk+rQt7CymSCPg6dVauv0I10tGYdyWkaetu98812yCI9eAOc9GdUI4+IbmtyI+ctI80MMg4zLyyNFtxInYL7MvAPcw8Pb95mkDb+0b3w35qp8Cb3w9beu341KPyD27lhQ1eX3LfVpCvo+lqUhNNHgi6KQ7GW9pq9dM2UZ/SOahzjR9uxu+jIoCKgXnceHEYCmWMs6sgf9WfYgW8fVYGcjAOy9/A4bHZfqRBBAx3JLbTgM3GyD1NI7Zq0heX5H0/oJ7YIAOb40YE1nIsgSD+V5ogp81VFyu1vsIkmKHqYIb100osgdzhGCjkCZKQulUjb7trX6GjMFwvFDRkx+WB8B0NviEPbd0UCZpjgsoxVODy3qnHpzvLZOL7Qd4f1vHjF2PSbQ6P45ud59ftSMicprnGKMM3b/3HwrMYCJwBlXrUb/4UBcvz/c1FAD3i9FEqeJZbnPj3m0ML846vzfhj59K/pUAZ55MN/XucLrhBvvwBXoJk+oR74zn3LIdlrvEjVpBJIn8HSPgGTVv09Tdsv0jEX6tX7UY6abvkpzf3dt0cte05kFtnRxhz43yUdCcSDftciy3rpwrU4AnAZ2sfwH1z2Av4="
+_WALK_MASK_SHAPE = (1024, 128)
+
+
+def _load_walk_mask() -> np.ndarray:
+    raw = zlib.decompress(base64.b64decode(_WALK_MASK_B64))
+    return np.frombuffer(raw, dtype=np.uint8).reshape(_WALK_MASK_SHAPE)
 
 
 def token_chunks(total_tokens: int, seq_len: int, max_chunk_tokens: int) -> list[int]:
@@ -347,6 +358,21 @@ class MLP(nn.Module):
         return self.proj(x * x)
 
 
+class SparseTokenFamilyHead(nn.Module):
+    """Sparse output head inspired by sTabNet's LinearGO layer."""
+    def __init__(self, model_dim: int, vocab_size: int, num_families: int, walk_mask_np: np.ndarray):
+        super().__init__()
+        self.to_families = CastedLinear(model_dim, num_families)
+        self.vocab_proj = CastedLinear(num_families, vocab_size)
+        self.vocab_proj.weight = mx.zeros_like(self.vocab_proj.weight)
+        self._walk_mask = mx.array(walk_mask_np, dtype=COMPUTE_DTYPE)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        families = nn.relu(self.to_families(x))
+        masked_w = self.vocab_proj.weight * self._walk_mask.astype(self.vocab_proj.weight.dtype)
+        return families @ masked_w.T
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -382,7 +408,7 @@ class GPT(nn.Module):
     # - tied embeddings for the LM head (the baseline default setup)
     def __init__(self, vocab_size: int, num_layers: int, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int,
                  logit_chunk_tokens: int, logit_softcap: float, rope_base: float, tied_embed_init_std: float,
-                 qk_gain_init: float):
+                 qk_gain_init: float, walk_mask: np.ndarray | None = None):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
@@ -399,6 +425,7 @@ class GPT(nn.Module):
             for i in range(num_layers)
         ]
         self.final_norm = RMSNormNoWeight()
+        self.sparse_head = SparseTokenFamilyHead(dim, vocab_size, walk_mask.shape[1], walk_mask) if walk_mask is not None else None
 
         for b in self.blocks:
             b.attn.proj.weight = mx.zeros_like(b.attn.proj.weight)
@@ -435,6 +462,8 @@ class GPT(nn.Module):
         y = target_ids.reshape(-1)
         if self.logit_chunk_tokens <= 0 or x.shape[0] <= self.logit_chunk_tokens:
             logits_proj = x @ self.tok_emb.weight.astype(x.dtype).T
+            if self.sparse_head is not None:
+                logits_proj = logits_proj + self.sparse_head(x)
             logits = self.softcap(logits_proj)
             return nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="mean")
 
@@ -443,6 +472,8 @@ class GPT(nn.Module):
         for s in range(0, n, self.logit_chunk_tokens):
             e = min(s + self.logit_chunk_tokens, n)
             logits_proj = x[s:e] @ self.tok_emb.weight.astype(x.dtype).T
+            if self.sparse_head is not None:
+                logits_proj = logits_proj + self.sparse_head(x[s:e])
             logits = self.softcap(logits_proj)
             loss_sum = loss_sum + nn.losses.cross_entropy(logits.astype(mx.float32), y[s:e], reduction="sum")
         return loss_sum / float(n)
@@ -490,12 +521,12 @@ class SplitOptimizers:
         self.matrix_keys = [
             k
             for k, p in params.items()
-            if k.startswith("blocks.") and p.ndim == 2 and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            if (k.startswith("blocks.") or k.startswith("sparse_head.")) and p.ndim == 2 and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
         ]
         self.scalar_keys = [
             k
             for k, p in params.items()
-            if k == "skip_weights" or (k.startswith("blocks.") and (p.ndim < 2 or any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)))
+            if k == "skip_weights" or ((k.startswith("blocks.") or k.startswith("sparse_head.")) and (p.ndim < 2 or any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)))
         ]
 
         self.muon = Muon(self.matrix_keys, params, args)
@@ -879,6 +910,10 @@ def main() -> None:
     # ==============================================================================
     # MODEL + OPTIMIZER SETUP
     # ==============================================================================
+    walk_mask = _load_walk_mask() if args.use_sparse_head else None
+    if walk_mask is not None:
+        log(f"sparse_head:enabled families={walk_mask.shape[1]} nonzeros={walk_mask.sum()}")
+
     model = GPT(
         vocab_size=args.vocab_size,
         num_layers=args.num_layers,
@@ -891,6 +926,7 @@ def main() -> None:
         rope_base=args.rope_base,
         tied_embed_init_std=args.tied_embed_init_std,
         qk_gain_init=args.qk_gain_init,
+        walk_mask=walk_mask,
     )
     opt = SplitOptimizers(model, args)
 
