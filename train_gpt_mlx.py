@@ -76,6 +76,16 @@ class Hyperparameters:
     logit_softcap: float = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
     rope_base: float = float(os.environ.get("ROPE_BASE", 10000.0))
     qk_gain_init: float = float(os.environ.get("QK_GAIN_INIT", 1.5))
+    # Depth recurrence (iP-VAE iterative refinement). 0 = legacy mode.
+    n_unique_blocks: int = int(os.environ.get("N_UNIQUE_BLOCKS", 0))
+    n_iterations: int = int(os.environ.get("N_ITERATIONS", 1))
+    use_iter_embed: bool = bool(int(os.environ.get("ITER_EMBED", "1")))
+    detach_iterations: bool = bool(int(os.environ.get("DETACH_ITERATIONS", "0")))
+    # Latent bottleneck at U-Net midpoint (iP-VAE iterative posterior).
+    use_latent_bottleneck: bool = bool(int(os.environ.get("USE_LATENT_BOTTLENECK", "0")))
+    latent_dim: int = int(os.environ.get("LATENT_DIM", 256))
+    latent_inner_steps: int = int(os.environ.get("LATENT_INNER_STEPS", 4))
+    latent_beta: float = float(os.environ.get("LATENT_BETA", 0.01))
 
     # Optimizer. We keep the same per-group defaults as train_gpt.py.
     beta1: float = float(os.environ.get("BETA1", 0.9))
@@ -366,13 +376,43 @@ class Block(nn.Module):
         self.mlp_scale = mx.ones((dim,), dtype=mx.float32)
         self.resid_mix = mx.array(np.stack((np.ones((dim,), dtype=np.float32), np.zeros((dim,), dtype=np.float32))))
 
-    def __call__(self, x: mx.array, x0: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, x0: mx.array,
+                 iter_attn_scale: mx.array | None = None,
+                 iter_mlp_scale: mx.array | None = None) -> mx.array:
         mix = self.resid_mix.astype(x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
         attn_out = self.attn(self.attn_norm(x))
-        x = x + self.attn_scale.astype(x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        a_s = self.attn_scale * iter_attn_scale if iter_attn_scale is not None else self.attn_scale
+        x = x + a_s.astype(x.dtype)[None, None, :] * attn_out
+        m_s = self.mlp_scale * iter_mlp_scale if iter_mlp_scale is not None else self.mlp_scale
+        x = x + m_s.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
+
+
+class LatentBottleneck(nn.Module):
+    """iP-VAE-style iterative posterior inference at U-Net midpoint."""
+    def __init__(self, model_dim: int, latent_dim: int):
+        super().__init__()
+        scale = (1.0 / latent_dim) ** 0.5
+        self.phi = mx.random.normal((latent_dim, model_dim), dtype=mx.float32) * scale
+        self.z_prior = mx.zeros((latent_dim,), dtype=mx.float32)
+        self.log_step_size = mx.array(-2.0, dtype=mx.float32)
+
+    def __call__(self, x_encoded: mx.array, n_steps: int, beta: float) -> tuple[mx.array, mx.array]:
+        B, S, D = x_encoded.shape
+        L = self.z_prior.shape[0]
+        phi = self.phi.astype(x_encoded.dtype)
+        step_size = mx.exp(self.log_step_size)
+        z_p = self.z_prior.astype(x_encoded.dtype)
+        z = mx.zeros((B, S, L), dtype=x_encoded.dtype) + z_p
+        for _ in range(n_steps):
+            x_hat = z @ phi
+            grad_recon = (x_encoded - x_hat) @ phi.T
+            z = z + step_size * (grad_recon - beta * (z - z_p))
+        x_refined = z @ phi
+        diff = z - z_p
+        kl = mx.array(0.5) * mx.mean(mx.sum(diff * diff, axis=-1))
+        return x_encoded + x_refined, kl
 
 
 class GPT(nn.Module):
@@ -380,9 +420,14 @@ class GPT(nn.Module):
     # - encoder half accumulates skip tensors
     # - decoder half consumes reversed skips with learned skip_weights
     # - tied embeddings for the LM head (the baseline default setup)
+    # - optional depth recurrence: shared blocks iterated T times (iP-VAE)
+    # - optional latent bottleneck at U-Net midpoint
     def __init__(self, vocab_size: int, num_layers: int, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int,
                  logit_chunk_tokens: int, logit_softcap: float, rope_base: float, tied_embed_init_std: float,
-                 qk_gain_init: float):
+                 qk_gain_init: float, n_unique_blocks: int = 0, n_iterations: int = 1,
+                 use_iter_embed: bool = True, detach_iterations: bool = False,
+                 use_latent_bottleneck: bool = False, latent_dim: int = 256,
+                 latent_inner_steps: int = 4, latent_beta: float = 0.01):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
@@ -390,13 +435,44 @@ class GPT(nn.Module):
         self.logit_softcap = logit_softcap
 
         self.tok_emb = nn.Embedding(vocab_size, dim)
-        self.num_encoder_layers = num_layers // 2
-        self.num_decoder_layers = num_layers - self.num_encoder_layers
-        self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
-        self.skip_weights = mx.ones((self.num_skip_weights, dim), dtype=mx.float32)
+        self.recurrent = n_unique_blocks > 0
+        if self.recurrent:
+            self.n_unique_blocks = n_unique_blocks
+            self.n_iterations = n_iterations
+            self.num_encoder_layers = n_unique_blocks // 2
+            self.num_decoder_layers = n_unique_blocks - self.num_encoder_layers
+            n_skip_per_iter = min(self.num_encoder_layers, self.num_decoder_layers)
+            self.num_skip_weights = n_skip_per_iter * max(n_iterations - 1, 0)
+            actual_blocks = n_unique_blocks
+            total_slots = n_iterations * n_unique_blocks
+            self.iter_attn_scales = mx.ones((total_slots, dim), dtype=mx.float32)
+            self.iter_mlp_scales = mx.ones((total_slots, dim), dtype=mx.float32)
+            self.use_iter_embed = use_iter_embed
+            if use_iter_embed:
+                self.iter_embeds = mx.zeros((n_iterations, dim), dtype=mx.float32)
+            self.detach_iterations = detach_iterations
+        else:
+            self.n_unique_blocks = num_layers
+            self.n_iterations = 1
+            self.num_encoder_layers = num_layers // 2
+            self.num_decoder_layers = num_layers - self.num_encoder_layers
+            self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
+            actual_blocks = num_layers
+            self.use_iter_embed = False
+            self.detach_iterations = False
+
+        if self.num_skip_weights > 0:
+            self.skip_weights = mx.ones((self.num_skip_weights, dim), dtype=mx.float32)
+
+        self.use_latent_bottleneck = use_latent_bottleneck
+        if use_latent_bottleneck:
+            self.bottleneck = LatentBottleneck(dim, latent_dim)
+            self.latent_inner_steps = latent_inner_steps
+            self.latent_beta = latent_beta
+
         self.blocks = [
             Block(dim, num_heads, num_kv_heads, mlp_mult, rope_base, qk_gain_init)
-            for i in range(num_layers)
+            for _ in range(actual_blocks)
         ]
         self.final_norm = RMSNormNoWeight()
 
@@ -411,41 +487,77 @@ class GPT(nn.Module):
         c = self.logit_softcap
         return c * mx.tanh(logits / c)
 
-    def __call__(self, input_ids: mx.array) -> mx.array:
+    def _forward_with_aux(self, input_ids: mx.array) -> tuple[mx.array, mx.array]:
         x = rms_norm(self.tok_emb(input_ids).astype(COMPUTE_DTYPE))
-        x0 = x
-        skips: list[mx.array] = []
+        x0_base = x
+        kl = mx.array(0.0, dtype=mx.float32)
 
-        for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
-            skips.append(x)
-        for i in range(self.num_decoder_layers):
-            # Odd layer counts have one more decoder block than encoder block. The baseline only
-            # applies a skip connection when one exists, then runs the remaining decoder block(s)
-            # without an added skip.
-            if skips:
-                x = x + self.skip_weights[i].astype(x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
-        return self.final_norm(x)
+        if not self.recurrent:
+            skips: list[mx.array] = []
+            for i in range(self.num_encoder_layers):
+                x = self.blocks[i](x, x0_base)
+                skips.append(x)
+            for i in range(self.num_decoder_layers):
+                if skips:
+                    x = x + self.skip_weights[i].astype(x.dtype)[None, None, :] * skips.pop()
+                x = self.blocks[self.num_encoder_layers + i](x, x0_base)
+            return self.final_norm(x), kl
+
+        # Recurrent path: shared blocks iterated T times with cross-iteration skips.
+        prev_skips: list[mx.array] = []
+        skip_idx = 0
+        for t in range(self.n_iterations):
+            if self.detach_iterations and t > 0:
+                x = mx.stop_gradient(x)
+            x0 = x0_base
+            if self.use_iter_embed:
+                x0 = x0 + self.iter_embeds[t].astype(x.dtype)[None, None, :]
+            # Encoder pass.
+            current_skips: list[mx.array] = []
+            for i in range(self.num_encoder_layers):
+                slot = t * self.n_unique_blocks + i
+                x = self.blocks[i](x, x0, self.iter_attn_scales[slot], self.iter_mlp_scales[slot])
+                current_skips.append(x)
+            # Latent bottleneck (optional, at each iteration's midpoint).
+            if self.use_latent_bottleneck:
+                x, kl_step = self.bottleneck(x, self.latent_inner_steps, self.latent_beta)
+                kl = kl + kl_step
+            # Decoder pass: consume skips from prior iteration.
+            for i in range(self.num_decoder_layers):
+                if prev_skips:
+                    x = x + self.skip_weights[skip_idx].astype(x.dtype)[None, None, :] * prev_skips.pop()
+                    skip_idx += 1
+                slot = t * self.n_unique_blocks + self.num_encoder_layers + i
+                x = self.blocks[self.num_encoder_layers + i](x, x0,
+                                                              self.iter_attn_scales[slot],
+                                                              self.iter_mlp_scales[slot])
+            prev_skips = current_skips
+        return self.final_norm(x), kl
+
+    def __call__(self, input_ids: mx.array) -> mx.array:
+        h, _ = self._forward_with_aux(input_ids)
+        return h
 
     def loss(self, input_ids: mx.array, target_ids: mx.array) -> mx.array:
-        # Cross-entropy over flattened tokens. We keep optional logit chunking because it is a useful
-        # memory knob on Macs, but the common path is chunk_tokens=0 (single matmul + CE).
-        x = self(input_ids).reshape(-1, self.tok_emb.weight.shape[1])
+        h, kl = self._forward_with_aux(input_ids)
+        x = h.reshape(-1, self.tok_emb.weight.shape[1])
         y = target_ids.reshape(-1)
         if self.logit_chunk_tokens <= 0 or x.shape[0] <= self.logit_chunk_tokens:
             logits_proj = x @ self.tok_emb.weight.astype(x.dtype).T
             logits = self.softcap(logits_proj)
-            return nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="mean")
-
-        loss_sum = mx.array(0.0, dtype=mx.float32)
-        n = int(x.shape[0])
-        for s in range(0, n, self.logit_chunk_tokens):
-            e = min(s + self.logit_chunk_tokens, n)
-            logits_proj = x[s:e] @ self.tok_emb.weight.astype(x.dtype).T
-            logits = self.softcap(logits_proj)
-            loss_sum = loss_sum + nn.losses.cross_entropy(logits.astype(mx.float32), y[s:e], reduction="sum")
-        return loss_sum / float(n)
+            ce = nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="mean")
+        else:
+            loss_sum = mx.array(0.0, dtype=mx.float32)
+            n = int(x.shape[0])
+            for s in range(0, n, self.logit_chunk_tokens):
+                e = min(s + self.logit_chunk_tokens, n)
+                logits_proj = x[s:e] @ self.tok_emb.weight.astype(x.dtype).T
+                logits = self.softcap(logits_proj)
+                loss_sum = loss_sum + nn.losses.cross_entropy(logits.astype(mx.float32), y[s:e], reduction="sum")
+            ce = loss_sum / float(n)
+        if self.use_latent_bottleneck:
+            return ce + self.latent_beta * kl
+        return ce
 
 # ==============================================================================
 # OPTIMIZERS (MUON + ADAM SPLIT)
@@ -490,13 +602,13 @@ class SplitOptimizers:
         self.matrix_keys = [
             k
             for k, p in params.items()
-            if k.startswith("blocks.") and p.ndim == 2 and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            if p.ndim == 2
+            and k != self.embed_key
+            and not any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+            and any(k.startswith(pfx) for pfx in ("blocks.", "bottleneck."))
         ]
-        self.scalar_keys = [
-            k
-            for k, p in params.items()
-            if k == "skip_weights" or (k.startswith("blocks.") and (p.ndim < 2 or any(pattern in k for pattern in CONTROL_TENSOR_NAME_PATTERNS)))
-        ]
+        matrix_set = set(self.matrix_keys)
+        self.scalar_keys = [k for k in params if k != self.embed_key and k not in matrix_set]
 
         self.muon = Muon(self.matrix_keys, params, args)
         self.adam_embed = optim.Adam(
@@ -891,6 +1003,14 @@ def main() -> None:
         rope_base=args.rope_base,
         tied_embed_init_std=args.tied_embed_init_std,
         qk_gain_init=args.qk_gain_init,
+        n_unique_blocks=args.n_unique_blocks,
+        n_iterations=args.n_iterations,
+        use_iter_embed=args.use_iter_embed,
+        detach_iterations=args.detach_iterations,
+        use_latent_bottleneck=args.use_latent_bottleneck,
+        latent_dim=args.latent_dim,
+        latent_inner_steps=args.latent_inner_steps,
+        latent_beta=args.latent_beta,
     )
     opt = SplitOptimizers(model, args)
 
@@ -925,11 +1045,21 @@ def main() -> None:
     else:
         log(f"train_loader:dataset:{dataset_name} train_shards:{actual_train_files}/{expected_train_files}")
     log(f"tokenizer_path:{args.tokenizer_path}")
+    layers_desc = (f"{args.n_unique_blocks}x{args.n_iterations}" if args.n_unique_blocks > 0
+                   else str(args.num_layers))
     log(
-        f"model_params:{n_params} vocab_size:{args.vocab_size} layers:{args.num_layers} "
+        f"model_params:{n_params} vocab_size:{args.vocab_size} layers:{layers_desc} "
         f"dim:{args.model_dim} heads:{args.num_heads} kv_heads:{args.num_kv_heads} "
         f"seq_len:{args.train_seq_len} tie_embeddings:{args.tie_embeddings}"
     )
+    if args.n_unique_blocks > 0:
+        eff_depth = args.n_unique_blocks * args.n_iterations
+        log(f"recurrent:unique_blocks={args.n_unique_blocks} iterations={args.n_iterations} "
+            f"effective_depth={eff_depth} iter_embed={args.use_iter_embed} "
+            f"detach_iterations={args.detach_iterations}")
+    if args.use_latent_bottleneck:
+        log(f"latent_bottleneck:dim={args.latent_dim} inner_steps={args.latent_inner_steps} "
+            f"beta={args.latent_beta}")
     log(
         f"iterations:{args.iterations} train_batch_tokens:{args.train_batch_tokens} grad_accum_steps:{args.grad_accum_steps} "
         f"microbatch_tokens:{args.microbatch_tokens} microbatch_batch_size:{args.microbatch_tokens // args.train_seq_len} "
